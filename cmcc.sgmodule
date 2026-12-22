@@ -1,9 +1,9 @@
 #!name=中国移动签到有礼
-#!desc=中国移动 App「签到有礼」每日自动签到 + 累计/连签奖励自动领取。打开 App 签到页时自动抓取凭证，无需手动配置。
+#!desc=中国移动 App「签到有礼」自动签到 + 累计/连签奖励自动领取。打开 App 签到页自动抓取凭证（App 票据约 2 小时过期，每天需打开一次签到页刷新）。
 #!author=jiuyueqingcheng
 #!homepage=https://github.com/jiuyueqingcheng/cmcc-surge-checkin
 #!arguments=checkin_hour:9,checkin_minute:0,keepalive:true,capture:true,policy:DIRECT
-#!arguments-desc=checkin_hour=每天签到小时(0-23，默认9)；checkin_minute=每天签到分钟(0-59，默认0)；keepalive=每小时保活一次，重置 app_token 的2小时过期计时(默认 true)；capture=打开 App 签到页时自动抓取凭证(默认 true)；policy=脚本请求出站策略，默认 DIRECT；直连 wx.10086.cn 失败时可改成你的代理策略组名（如 Proxy）。
+#!arguments-desc=checkin_hour=每天签到小时(0-23，默认9)；checkin_minute=每天签到分钟(0-59，默认0)；keepalive=每小时检查一次凭证是否仍有效，失败只通知一次(默认 true；app_token 约2小时固定过期，保活不能续期)；capture=打开 App 签到页时自动抓取凭证(默认 true)；policy=脚本请求出站策略，默认 DIRECT；直连 wx.10086.cn 失败时可改成你的代理策略组名（如 Proxy）。
 
 [Script]
 中国移动签到 = type=cron,cronexp="{{{checkin_minute}}} {{{checkin_hour}}} * * *",timeout=90,wake-system=1,script-path=https://cdn.jsdelivr.net/gh/jiuyueqingcheng/cmcc-surge-checkin@main/cmcc.js,argument=mode=checkin&policy={{{policy}}}

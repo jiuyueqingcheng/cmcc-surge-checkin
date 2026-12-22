@@ -2,7 +2,9 @@
 
 每天自动完成中国移动 App「签到有礼」签到，并自动领取累计 / 连签奖励（如 14 签 1GB 日包）。
 
-> 2026-12-23 重写版：在 Surge iOS 6.100.0（build 4065）上实测通过。旧版在 Surge 上会卡死到脚本超时，详见下方「本版修复点」。
+> **注意**：签到用的 App 票据 `app_token` 约 **2 小时固定过期**，服务端不下发续期票据，保活也续不了。所以每天需要打开一次中国移动 App 的「签到有礼」页，让模块自动抓取新凭证；09:00 的定时签到只在票据仍有效时成功，过期会发失败通知提醒你。
+
+> 2026-12-23 重写版：在 Surge iOS 6.100.0（build 4063 / 6.1.0）上实测通过。旧版在 Surge 上会卡死到脚本超时，详见下方「本版修复点」。
 
 ## 安装
 
@@ -25,7 +27,7 @@ https://raw.githubusercontent.com/jiuyueqingcheng/cmcc-surge-checkin/main/cmcc.s
 | 脚本 | 类型 | 说明 |
 |---|---|---|
 | 中国移动签到 | cron，每日 `checkin_hour:checkin_minute`（默认 09:00） | 签到 + 自动领取累计 / 连签奖励；无论结果都发通知 |
-| 中国移动保活 | cron，每小时整点 | 调一次 `appTokenLogin` 重置 `app_token` 的约 2 小时过期计时；成功不打扰，失败才通知 |
+| 中国移动保活 | cron，每小时整点 | 调一次 `appTokenLogin` 检查凭证是否仍有效（能换到 H5 会话才算成功）；成功不打扰，失败 6 小时内只通知一次 |
 | 中国移动凭证抓取 | http-request，`wx.10086.cn/qwhdsso/appTokenLogin` | 打开 App 签到页时自动抓取并保存凭证 |
 
 ## 凭证怎么来
@@ -44,9 +46,10 @@ https://raw.githubusercontent.com/jiuyueqingcheng/cmcc-surge-checkin/main/cmcc.s
 
 ## 凭证有效期（重要）
 
-- `token`（App 会话票据）服务端约 **2 小时**过期，模块每小时的保活会重置这个计时，长期在线时不用管。
-- `appTokenLogin` 成功后脚本缓存账号级 `jwt`（键 `cmcc_jwt_<手机尾号>`，30 天内滚动更新）。续期顺序：`jwt+app_token` → `jwt-only` → 仅 `app_token`。
-- App 退出登录 / 被踢下线 / 换网络环境被风控，票据会彻底失效，保活也会失败（会发失败通知）。此时回到 App 重新打开一次签到页触发抓取即可。
+- `token`（App 生成的 `JSESSIONID` 票据）**约 2 小时固定过期**，从 App 登录那一刻算起，跟调用次数无关。实测：23 点多抓到的票据 00:21 还能换会话，01:00 已返回「APP登录状态已过期」，期间每小时都跑了保活。
+- **保活不能续期**：`appTokenLogin` 的响应不带 `Set-Cookie`（服务端不下发新的 App 票据），凭证过期后 `jwt+app_token`、`jwt-only`、仅 `app_token` 三种尝试全部失败。`jwt` 缓存（键 `cmcc_jwt_<手机尾号>`）只是续期路径里优先尝试的票据；`app_token` 一旦过期，单独的 `jwt` 也换不到会话。
+- 结论：**签到要在票据有效期内执行**。每天打开一次中国移动 App → 我的 → 签到有礼，抓取脚本会写入新票据（通知「✅ 中国移动凭证已更新」），当天的定时签到（或手动触发）就能成功；超过 2 小时没打开 App，定时签到会失败并发一条失败通知提醒。
+- 凭证失效后每小时保活也会失败，但同一轮失效只发一次失败通知（6 小时内静默），抓到新票据并保活成功后重新计数。
 
 ## 模块参数
 
@@ -92,6 +95,7 @@ https://raw.githubusercontent.com/jiuyueqingcheng/cmcc-surge-checkin/main/cmcc.s
 - **jwt 续期多一条 `jwt-only`**（`jwtToken` 有值、`token` 留空）尝试，旧票据过期但 jwt 仍有效时也能续。
 - **独立状态键** `cmcc_checkin_status`，不再写 Paperclip 的 `cmcc_status` / `checkin_registry`。
 - 奖励名只在类别为流量（`FLOW` → MB）/ 话费（`FEE` → 元）时拼上数值，避免「14签1GB日包(需激活) 1」这种尾巴。
+- **保活失败通知去重**：凭证过期后每小时保活都会失败，现在同一轮失效只通知一次（状态键 `cmcc_keepalive_alert`，6 小时内静默；保活成功后清空）。文档里「保活重置 2 小时过期计时」的说法已按实测更正。
 
 ## 已验证
 
@@ -99,7 +103,8 @@ https://raw.githubusercontent.com/jiuyueqingcheng/cmcc-surge-checkin/main/cmcc.s
 
 - `mode=checkin`：`appTokenLogin 成功（app_token）` → 会话建立 → 「累计 13 天，今日未签」→ `domark` SUCCESS → 累计 14 天 → `taskAward 312783` 领到「14签1GB日包(需激活)」→ 通知「中国移动 ✅ 签到完成」。同日再跑：`appTokenLogin 成功（jwt+app_token）` → 「今日已签到（累计 14 天），无需操作」。
 - `mode=keepalive`：`appTokenLogin 成功（jwt+app_token）` → 保活成功，无通知。
-- `cmcc-capture.js`：模拟 `appTokenLogin` 请求体 → 抽出字段写入 `cmcc_account` 并通知「✅ 中国移动凭证已更新」。
+- `cmcc-capture.js`（真机）：打开 App 签到页 → 抓到新的 `JSESSIONID=19d833d1-…` 写入 `cmcc_account` → 紧接着跑「中国移动签到」：`appTokenLogin 成功（jwt+app_token）` → 「今日已签到（累计 14 天），无需操作」；随后跑「中国移动保活」也成功。
+- 旧票据（`JSESSIONID=3d1b9a3d-…`）在 01:00 的定时保活里返回「APP登录状态已过期」，`appTokenLogin` 响应头无 `Set-Cookie`。
 
 ## 文件
 

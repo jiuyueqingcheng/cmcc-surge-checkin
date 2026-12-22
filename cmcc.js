@@ -1,7 +1,8 @@
 // 中国移动 App「签到有礼」Surge 自动签到 / 保活脚本
 // 由 cmcc.sgmodule 调用：
 //   mode=checkin   每天定时签到 + 领取累计/连签奖励（幂等：今日已签则跳过 domark）
-//   mode=keepalive 每小时调用一次 appTokenLogin，重置 app_token 的服务端过期计时
+//   mode=keepalive 每小时调用一次 appTokenLogin 检查凭证是否仍有效（能换到会话才算成功）
+//                  实测 appTokenLogin 响应不下发新 Set-Cookie，app_token 约 2 小时固定过期，保活无法续期
 // 凭证：$persistentStore["cmcc_account"]，由 cmcc-capture.js 在 App 打开签到 H5 时抓取写入。
 // 流程（2026-12-22 实测）：
 //   1. GET  /qwhdsso/login?dlwmh=true&actUrl=<活动页>  → 解析 loginPath 中的 sid
@@ -11,7 +12,7 @@
 //   5. POST /qwhdhub/api/mark/mark31/domark           {"date":"YYYYMMDD"}
 //   6. POST /qwhdhub/api/mark/mark31/taskAward/<id>   {}
 
-var VERSION = "2026-12-23";
+var VERSION = "2026-12-23b";
 var ENV_NAME = "中国移动";
 // 独立命名空间：避免与 Paperclip 签到合集的 cmcc_status / checkin_registry 冲突
 var STATUS_KEY = "cmcc_checkin_status";
@@ -445,7 +446,20 @@ async function main() {
   var detail = sections.join(" | ");
   if (mode === "keepalive") {
     log((allOk ? "保活成功: " : "保活失败: ") + detail);
-    if (!allOk) notify("中国移动 ❌ 保活失败", "", sections.join("\n\n"));
+    // 凭证过期后每小时都会失败：同一轮过期只通知一次，成功一次后重新武装
+    var alertKey = "cmcc_keepalive_alert";
+    if (!allOk) {
+      var lastAlert = Number(storeGet(alertKey) || 0) || 0;
+      var nowMs = Date.now();
+      if (!lastAlert || nowMs - lastAlert > 6 * 3600 * 1000) {
+        notify("中国移动 ❌ 保活失败", "", sections.join("\n\n"));
+        storeSet(String(nowMs), alertKey);
+      } else {
+        log("保活失败通知 6 小时内已发过，本次静默");
+      }
+    } else {
+      storeSet("", alertKey);
+    }
   } else {
     notify("中国移动 " + (allOk ? "✅ 签到完成" : "❌ 签到失败"), "", sections.join("\n\n"));
     log((allOk ? "签到完成: " : "签到失败: ") + detail);
