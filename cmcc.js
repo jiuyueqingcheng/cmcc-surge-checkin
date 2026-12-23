@@ -3,7 +3,8 @@
 //   mode=checkin   每天定时签到 + 领取累计/连签奖励（幂等：今日已签则跳过 domark）
 //   mode=keepalive 每小时调用一次 appTokenLogin 检查凭证是否仍有效（能换到会话才算成功）
 //                  实测 appTokenLogin 响应不下发新 Set-Cookie，app_token 约 2 小时固定过期，保活无法续期
-// 凭证：$persistentStore["cmcc_account"]，由 cmcc-capture.js 在 App 打开签到 H5 时抓取写入。
+//   http-request   拦截 POST /qwhdsso/appTokenLogin：保存 App 票据后立即签到一次（打开签到页即自动签到）
+// 凭证：$persistentStore["cmcc_account"]，在 App 打开签到 H5 时自动抓取写入。
 // 流程（2026-12-22 实测）：
 //   1. GET  /qwhdsso/login?dlwmh=true&actUrl=<活动页>  → 解析 loginPath 中的 sid
 //   2. POST /qwhdsso/appTokenLogin?sid=...            → {jwt, url}（优先缓存 jwt 续期，回落 app_token）
@@ -12,10 +13,12 @@
 //   5. POST /qwhdhub/api/mark/mark31/domark           {"date":"YYYYMMDD"}
 //   6. POST /qwhdhub/api/mark/mark31/taskAward/<id>   {}
 
-var VERSION = "2026-12-23b";
+var VERSION = "2026-12-23c";
 var ENV_NAME = "中国移动";
 // 独立命名空间：避免与 Paperclip 签到合集的 cmcc_status / checkin_registry 冲突
 var STATUS_KEY = "cmcc_checkin_status";
+var ACCOUNT_KEY = "cmcc_account";
+var AUTO_CHECKIN_WAIT_MS = 6000;   // 抓取后等待自动签到的上限；超过就先放行 App 请求
 var BASE = "https://wx.10086.cn";
 var DEFAULT_ACTIVITY_ID = "1021122301";
 var DEFAULT_CHANNEL_ID = "P00000057578";
@@ -273,7 +276,7 @@ function parsePrize(markResult) {
   return parts.filter(Boolean).join(" ");
 }
 
-async function claimTaskAwards(session, ua, statusData) {
+async function claimTaskAwards(session, ua, statusData, deadline) {
   var results = [];
   var names = {};
   [statusData.taskAwardChance, statusData.accumulateTaskInfo, statusData.myTaskInfo].forEach(function (pool) {
@@ -295,6 +298,10 @@ async function claimTaskAwards(session, ua, statusData) {
     if (task.taskType === "accumulate" && task.num) bits.push("累计" + task.num + "签");
     if (names[tid]) bits.push(names[tid]);
     if (bits.length) label += "（" + bits.join("·") + "）";
+    if (deadline && Date.now() > deadline - 1500) {
+      results.push(label + " 留给后续定时任务领取（等待已到上限）");
+      continue;
+    }
     try {
       var r = await httpPost(BASE + "/qwhdhub/api/mark/mark31/taskAward/" + encodeURIComponent(tid), apiHeaders(session, ua), "{}");
       var resp = parseJson(r.body) || {};
@@ -310,13 +317,14 @@ async function claimTaskAwards(session, ua, statusData) {
     } catch (e) {
       results.push(label + " 领取失败: " + ((e && e.message) || e));
     }
+    if (deadline && Date.now() > deadline - 1500) continue;   // 时间不够就不再停顿，下一轮直接标记留给定时任务
     await sleep(1000 + Math.floor(Math.random() * 1000));
   }
   return results;
 }
 
 // ------------------------------------------------------------ 单账号执行
-async function runCheckin(acc) {
+async function runCheckin(acc, deadline) {
   var ua = userAgent(acc);
   var lines = [];
   var today = todayStr();
@@ -378,7 +386,7 @@ async function runCheckin(acc) {
       if (!chances.length) {
         log("[" + tag(acc.phone) + "] 当前无可领取的累计/连签奖励");
       } else {
-        var claims = await claimTaskAwards(session, ua, statusData);
+        var claims = await claimTaskAwards(session, ua, statusData, deadline);
         claims.forEach(function (c) { lines.push("[领奖] " + c); });
       }
     }
@@ -390,6 +398,94 @@ async function runKeepalive(acc) {
   var session = await exchangeSession(acc);
   var tok = session.cookie.value || "";
   return { ok: true, lines: ["会话保活成功（" + session.cookie.name + "=" + tok.slice(0, 12) + "…）"] };
+}
+
+// ------------------------------------------------------------ 凭证抓取 + 立即签到（http-request 上下文）
+function withTimeout(promise, ms) {
+  return new Promise(function (resolve) {
+    var done = false;
+    var timer = setTimeout(function () { if (!done) { done = true; resolve({ timeout: true }); } }, ms);
+    promise.then(
+      function (v) { if (!done) { done = true; clearTimeout(timer); resolve(v); } },
+      function (e) { if (!done) { done = true; clearTimeout(timer); resolve({ error: e }); } }
+    );
+  });
+}
+
+async function runCapture(arg) {
+  var released = false;
+  function release() { if (!released) { released = true; try { $done({}); } catch (e) {} } }
+  var tg = "";
+  try {
+    var cap = String(arg.capture == null ? "true" : arg.capture).toLowerCase();
+    if (cap === "false" || cap === "0" || cap === "off" || cap === "no") { log("capture 已关闭，跳过"); return; }
+
+    var obj = null;
+    try {
+      var body = (typeof $request !== "undefined" && $request) ? $request.body : null;
+      if (body && typeof body === "object") obj = body;
+      else if (body) obj = JSON.parse(String(body));
+    } catch (e) { obj = null; }
+    if (!obj || typeof obj !== "object" || !obj.token) {
+      log("appTokenLogin 请求体为空或不是预期 JSON（无 token 字段），跳过");
+      return;
+    }
+
+    var keep = {};
+    ["token", "userCheckId", "provinceCode", "cityCode", "carrierOperator", "appVersionCode", "activityId", "channelId", "yx", "redCode"].forEach(function (k) {
+      if (obj[k] != null) keep[k] = obj[k];
+    });
+
+    var prevRaw = storeGet(ACCOUNT_KEY) || "";
+    if (prevRaw) {
+      try {
+        var prevObj = JSON.parse(prevRaw);
+        if (prevObj && typeof prevObj === "object") {
+          // 抓包的请求体里通常没有活动参数，沿用旧值
+          if (!keep.activityId && prevObj.activityId) keep.activityId = prevObj.activityId;
+          if (!keep.channelId && prevObj.channelId) keep.channelId = prevObj.channelId;
+          if (!keep.yx && prevObj.yx) keep.yx = prevObj.yx;
+          if (!keep.redCode && prevObj.redCode) keep.redCode = prevObj.redCode;
+        }
+      } catch (e) {}
+    }
+
+    var text = JSON.stringify(keep);
+    if (text === prevRaw) { log("凭证未变化，跳过"); return; }
+
+    storeSet(text, ACCOUNT_KEY);
+    var acc = normalizeAccount(keep);
+    tg = phoneTag(acc.phone);
+    log("凭证已更新: " + tg + " token=" + String(acc.app_token).slice(0, 28) + "…");
+
+    // App 票据约 2 小时固定过期，抓到新票据的这一刻是最可靠的签到时机：立刻签到一次（最多等 AUTO_CHECKIN_WAIT_MS）
+    if (!acc.app_token) throw new Error("缺少 token");
+    if (!/^1\d{10}$/.test(acc.phone)) throw new Error("缺少合法手机号（userCheckId 无法解析）");
+    var res = await withTimeout(runCheckin(acc, Date.now() + AUTO_CHECKIN_WAIT_MS), AUTO_CHECKIN_WAIT_MS + 500);
+    if (res && res.timeout) {
+      log("自动签到未在 " + Math.round(AUTO_CHECKIN_WAIT_MS / 1000) + " 秒内完成，先放行 App 请求，交给后续定时任务");
+      notify("中国移动 ⏳ 凭证已更新，自动签到超时", tg, "未在等待上限内签完，已放行 App 请求；稍后定时任务或下次打开签到页补签。");
+      saveStatus("capture", false, "👤 " + tg + "\n自动签到超时，已放行 App 请求");
+      return;
+    }
+    if (res && res.error) throw res.error;
+    var lines = (res && res.lines) || [];
+    log("自动签到" + (res && res.ok ? "完成: " : "失败: ") + tg + " " + lines.join(" | "));
+    if (res && res.ok) {
+      notify("中国移动 ✅ 已自动签到", tg, lines.join("\n"));
+    } else {
+      notify("中国移动 ⚠️ 自动签到失败", tg, lines.join("\n"));
+    }
+    saveStatus("capture", !!(res && res.ok), "👤 " + tg + "\n" + lines.join("\n"));
+  } catch (e) {
+    var em = String((e && e.message) || e);
+    log("抓取后自动签到失败: " + em);
+    var hint = /appTokenLogin|过期|expired/i.test(em) ? "\n稍后定时任务会再试；若持续失败请重新打开 App 签到页。" : "";
+    notify("中国移动 ⚠️ 凭证已更新，自动签到失败", tg, "❌ " + em + hint);
+    saveStatus("capture", false, "👤 " + tg + "\n❌ 自动签到失败: " + em + hint);
+  } finally {
+    release();
+  }
 }
 
 // ------------------------------------------------------------ 状态与主流程
@@ -409,6 +505,8 @@ async function main() {
   var arg = parseArgument();
   if (arg.policy && String(arg.policy).trim()) HTTP_POLICY = String(arg.policy).trim();
   if (arg.timeout && Number(arg.timeout) > 0) HTTP_TIMEOUT = Number(arg.timeout);
+  // http-request 上下文（被 appTokenLogin 请求触发）：抓凭证并立即签到，$done({}) 放行请求在 runCapture 的 finally 里
+  if (typeof $request !== "undefined" && $request && $request.url) { await runCapture(arg); return; }
   var mode = String(arg.mode || "checkin").toLowerCase();
   if (mode !== "keepalive") mode = "checkin";
   if (mode === "keepalive") {
